@@ -1494,6 +1494,212 @@ aws s3api head-bucket --bucket "$OLD_BUCKET"             # 404 Not Found: it is 
 
 ---
 
+## Part 14 — Switching it off, and bringing it back
+
+For when the system is not needed for a while, after a demonstration for
+example, but should be easy to restore. It saves the whole server as an AMI (a
+machine image that includes the disk, and so the database, certificates and
+containers), then terminates the instance. To remove the project for good, use
+[Teardown](#teardown) instead.
+
+### 14.1 What it saves
+
+Stopping the instance is not enough to stop paying for it (Mumbai list prices):
+
+| | Stopped | Saved as an AMI and terminated |
+|---|---|---|
+| Instance hours | $0 | $0 |
+| 30 GB root volume | $2.74 a month | $0 |
+| Elastic IP | $3.65 a month until released, attached or not | $0 |
+| AMI snapshot | none | about $0.05 a month per GB of disk in use, $1.50 at most |
+| ECR images, SSM parameter | about $0.15 a month | the same |
+
+For a break of a few days, just stop it
+(`aws ec2 stop-instances --instance-ids "$INSTANCE_ID"`) and start it again
+later: it keeps its Elastic IP and nothing needs changing.
+
+### 14.2 What must stay
+
+**Used by other projects in the account. Do not delete:**
+
+- the shared S3 bucket, `$DEPLOY_BUCKET`, and everything outside
+  `smart_access_control_web/` in it;
+- the GitHub OIDC provider in IAM, which every project's deploy role uses;
+- the default VPC and its subnets;
+- any instance, Elastic IP, security group, role, repository or parameter whose
+  name does not start with `smart-access`.
+
+**Needed to bring this project back. Free, or a few cents a month:**
+
+- the IAM roles `smart-access-instance` and `smart-access-github-deploy`, and
+  the instance profile;
+- the security group `smart-access-sg`;
+- the SSM parameter `/smart-access/prod/env`, which holds `APP_KEY`;
+- the ECR repository `smart-access-control`.
+
+### 14.3 Switch it off
+
+**1. Find the instance and its Elastic IP.**
+
+```sh
+export AWS_REGION=ap-south-1 AWS_PAGER=""
+export INSTANCE_NAME=smart-access-prod
+
+export INSTANCE_ID=$(aws ec2 describe-instances \
+  --filters "Name=tag:Name,Values=$INSTANCE_NAME" Name=instance-state-name,Values=running,stopped \
+  --query 'Reservations[].Instances[].InstanceId' --output text)
+export EIP_ALLOC=$(aws ec2 describe-addresses --filters "Name=instance-id,Values=$INSTANCE_ID" \
+  --query 'Addresses[].AllocationId' --output text)
+
+echo "$INSTANCE_ID / $EIP_ALLOC"      # exactly one of each, or stop here
+```
+
+**2. Keep a copy of the latest dump.** The one in S3 expires after 30 days.
+`DEPLOY_BUCKET` and `S3_PREFIX` come from
+[Recovering your shell variables](#recovering-your-shell-variables). For a
+dump of this moment, run `sudo systemctl start smart-access-backup.service` on
+the instance first.
+
+```sh
+mkdir -p ~/smart-access-backup
+latest=$(aws s3 ls "s3://$DEPLOY_BUCKET/$S3_PREFIX/backups/mysql/" | awk '/\.sql\.gz$/ {print $4}' | sort | tail -1)
+aws s3 cp "s3://$DEPLOY_BUCKET/$S3_PREFIX/backups/mysql/$latest" ~/smart-access-backup/
+gunzip -t ~/smart-access-backup/"$latest" && ls -lh ~/smart-access-backup
+```
+
+**3. Note the addresses the application uses.** Any that contain the Elastic IP
+itself must be changed when it comes back (14.4):
+
+```sh
+aws ssm get-parameter --name /smart-access/prod/env --with-decryption \
+  --query Parameter.Value --output text \
+  | grep -E '^(SITE_ADDRESS|APP_URL|SANCTUM_STATEFUL_DOMAINS|REVERB_HOST|MQTT_PUBLIC_HOST)='
+```
+
+**4. Stop it and save it as an AMI.** Stopping first means the database is on
+disk in a consistent state.
+
+```sh
+aws ec2 stop-instances --instance-ids "$INSTANCE_ID"
+aws ec2 wait instance-stopped --instance-ids "$INSTANCE_ID"
+
+export IMAGE_NAME=$INSTANCE_NAME-$(date -u +%Y%m%d-%H%M)
+export SAVED_AMI=$(aws ec2 create-image --instance-id "$INSTANCE_ID" \
+  --name "$IMAGE_NAME" --description "Smart Access Control, full server" \
+  --tag-specifications \
+    "ResourceType=image,Tags=[{Key=Name,Value=$IMAGE_NAME}]" \
+    "ResourceType=snapshot,Tags=[{Key=Name,Value=$IMAGE_NAME}]" \
+  --query ImageId --output text)
+
+aws ec2 wait image-available --image-ids "$SAVED_AMI"
+aws ec2 describe-images --image-ids "$SAVED_AMI" --query 'Images[0].[ImageId,Name,State]' --output text
+```
+
+If the wait times out, run it again. **Go on only when the state is
+`available`.** To be certain the image works, do a trial run of step 1 of 14.4
+now with another `Name` tag, look at it, and terminate that copy.
+
+**5. Terminate it and release the address.** Permanent: the volume is deleted
+with the instance, and the address will probably not be available again.
+
+```sh
+aws ec2 terminate-instances --instance-ids "$INSTANCE_ID"
+aws ec2 wait instance-terminated --instance-ids "$INSTANCE_ID"
+aws ec2 release-address --allocation-id "$EIP_ALLOC"
+```
+
+**6. Delete the DNS record** that pointed at that address. AWS may give the
+address to someone else.
+
+**7. If you set up Parts 9.2 and 9.3**, their leftovers remain: delete the
+alarm with
+`aws cloudwatch delete-alarms --alarm-names smart-access-system-check-failed`,
+and the old daily snapshots, which are billed, along with their policy. The
+snapshot to keep is the one named after the AMI.
+
+**8. Check what is left.** Neither list should show `smart-access-prod`, and
+the other projects should still be there:
+
+```sh
+aws ec2 describe-instances --filters Name=instance-state-name,Values=running,stopped \
+  --query 'Reservations[].Instances[].Tags[?Key==`Name`].Value' --output text
+aws ec2 describe-addresses --query 'Addresses[].[PublicIp,Tags[?Key==`Name`]|[0].Value]' --output text
+```
+
+While it is off, a push to `prod` fails at the deploy step.
+
+### 14.4 Bring it back
+
+**1. Launch from the newest saved image.** No user data: the image is already
+set up.
+
+```sh
+export AWS_REGION=ap-south-1 AWS_PAGER=""
+export INSTANCE_NAME=smart-access-prod
+
+export SAVED_AMI=$(aws ec2 describe-images --owners self \
+  --filters "Name=name,Values=$INSTANCE_NAME-*" \
+  --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text)
+export SG_ID=$(aws ec2 describe-security-groups --filters Name=group-name,Values=smart-access-sg \
+  --query 'SecurityGroups[0].GroupId' --output text)
+export SUBNET_ID=$(aws ec2 describe-subnets --filters Name=default-for-az,Values=true \
+  --query 'Subnets[0].SubnetId' --output text)
+echo "$SAVED_AMI / $SG_ID / $SUBNET_ID"
+
+export INSTANCE_ID=$(aws ec2 run-instances \
+  --image-id "$SAVED_AMI" \
+  --instance-type t4g.small \
+  --subnet-id "$SUBNET_ID" \
+  --security-group-ids "$SG_ID" \
+  --associate-public-ip-address \
+  --iam-instance-profile Name=smart-access-instance \
+  --metadata-options "HttpTokens=required,HttpEndpoint=enabled" \
+  --credit-specification "CpuCredits=standard" \
+  --tag-specifications \
+      "ResourceType=instance,Tags=[{Key=Name,Value=$INSTANCE_NAME},{Key=Backup,Value=daily}]" \
+      "ResourceType=volume,Tags=[{Key=Name,Value=$INSTANCE_NAME},{Key=Backup,Value=daily}]" \
+  --query 'Instances[0].InstanceId' --output text)
+aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+```
+
+**2. Give it a new Elastic IP.**
+
+```sh
+export EIP_ALLOC=$(aws ec2 allocate-address --domain vpc \
+  --tag-specifications "ResourceType=elastic-ip,Tags=[{Key=Name,Value=$INSTANCE_NAME}]" \
+  --query AllocationId --output text)
+aws ec2 associate-address --instance-id "$INSTANCE_ID" --allocation-id "$EIP_ALLOC"
+aws ec2 describe-addresses --allocation-ids "$EIP_ALLOC" --query 'Addresses[0].PublicIp' --output text
+```
+
+**3. Point the DNS record at it** (Part 11). The containers start by
+themselves with the instance.
+
+**4. If any setting noted in 14.3 contained the old address**, change it in the
+parameter ([Part 4.2](#42-write-the-parameter)) and redeploy:
+
+```sh
+gh workflow run deploy-prod.yml -R lilanmanoj/smart_access_control_web --ref prod
+```
+
+**5. Check it:** `curl -I https://<your-hostname>/up`, then sign in. If you had
+an auto-recovery alarm, create it again (Part 9.3): it named the old instance.
+
+### 14.5 Deleting the saved image
+
+Once the system is back and working, or will never be needed again. An AMI's
+snapshot is separate, and stays billed until it is deleted too:
+
+```sh
+aws ec2 describe-images --owners self --filters "Name=name,Values=smart-access-prod-*" \
+  --query 'Images[].[ImageId,Name,BlockDeviceMappings[0].Ebs.SnapshotId]' --output text
+
+aws ec2 deregister-image --image-id <ami-id>
+aws ec2 delete-snapshot --snapshot-id <snapshot-id>
+```
+
+---
+
 ## Running it day to day
 
 Everything goes through an SSM session:
@@ -1652,6 +1858,9 @@ only records which slot belongs to whom. A restored database knows the
 enrolments; the sensors still hold the templates.
 
 ## Teardown
+
+This removes the project for good. To switch it off and keep a way back, use
+[Part 14](#part-14--switching-it-off-and-bringing-it-back).
 
 ```sh
 aws ec2 terminate-instances --instance-ids "$INSTANCE_ID"
