@@ -92,11 +92,11 @@ changing `DB_HOST`.
 | **EC2** `t4g.small`, Amazon Linux 2023 arm64 | Runs everything. |
 | **Elastic IP** | The static public address you asked for — and what your domain will point at later. |
 | **Security group** | Inbound 80 and 443, plus 1883 for the panels' MQTT doorbell (device API 1.4.0; see Part 12). No SSH port. |
-| **IAM instance profile** | Pull from ECR, read the config parameter, write backups, accept SSM commands. |
+| **IAM instance profile** | Pull from ECR, read the config parameter, read release bundles, write backups, accept SSM commands. |
 | **SSM Parameter Store** SecureString | The entire `.env`. One place, encrypted, survives the instance. |
-| **S3** bucket | Nightly database dumps, expired on a lifecycle rule. |
+| **S3** shared bucket, named by `DEPLOY_BUCKET`; this project uses keys under `smart_access_control_web/` only | Release bundles and nightly database dumps, expired by lifecycle rules. One bucket serves several projects (Part 3). |
 | **DLM** policy | Daily EBS snapshots with automatic retention. |
-| **IAM** OIDC role | Lets GitHub Actions push to ECR and trigger a deploy with no stored keys. |
+| **IAM** OIDC role | Lets GitHub Actions push to ECR, upload release bundles and trigger a deploy with no stored keys. |
 | **CloudWatch** alarm | Auto-recovers the instance if its host fails. |
 
 No VPC to build — the region's default VPC is right for one instance. No load
@@ -203,9 +203,10 @@ export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 export PROJECT=smart-access
 export GH_REPO=lilanmanoj/smart_access_control_web
 export INSTANCE_NAME=smart-access-prod
-export BACKUP_BUCKET=$PROJECT-backups-$ACCOUNT_ID    # bucket names are global
+export DEPLOY_BUCKET=lmanoj-common-$ACCOUNT_ID      # the shared bucket (Part 3)
+export S3_PREFIX=smart_access_control_web           # everything this project stores goes under it
 
-echo "$AWS_REGION / $ACCOUNT_ID / $BACKUP_BUCKET"
+echo "$AWS_REGION / s3://$DEPLOY_BUCKET/$S3_PREFIX/"
 ```
 
 ---
@@ -237,42 +238,86 @@ aws ecr put-lifecycle-policy \
 
 ---
 
-## Part 3 — The backup bucket
+## Part 3 — The shared S3 bucket
+
+One private bucket serves several projects. Each project keeps its objects
+under its own top-level prefix, and its IAM policies reach that prefix only.
+This project's prefix is `smart_access_control_web/`:
+
+| Prefix | Contents | Kept |
+|---|---|---|
+| `smart_access_control_web/releases/` | The small bundle each deploy unpacks on the instance: `docker-compose.aws.yml`, `aws/` and `docker/`. | 90 days |
+| `smart_access_control_web/backups/mysql/` | The nightly database dumps (Part 9). | 30 days |
+
+The deploys take the bucket name from one place, the `DEPLOY_BUCKET` repository
+variable (Part 8.1). `$DEPLOY_BUCKET` in this shell must be the same name. The
+prefix is set in
+[.github/workflows/deploy-prod.yml](../../.github/workflows/deploy-prod.yml).
+
+> Already running with the old `smart-access-backups-…` bucket? Follow
+> [Part 13](#part-13--moving-an-existing-installation-to-the-shared-bucket),
+> which refers back to the blocks it needs from here.
+
+### 3.1 Create the bucket (once, for all projects)
+
+Skip this if it exists already:
 
 ```sh
-aws s3api create-bucket \
-  --bucket "$BACKUP_BUCKET" \
-  --region "$AWS_REGION" \
+aws s3api head-bucket --bucket "$DEPLOY_BUCKET" >/dev/null 2>&1 \
+  && echo "exists: skip to 3.2" || echo "not found: create it"
+```
+
+```sh
+aws s3api create-bucket --bucket "$DEPLOY_BUCKET" --region "$AWS_REGION" \
   --create-bucket-configuration "LocationConstraint=$AWS_REGION"
 
-aws s3api put-bucket-encryption --bucket "$BACKUP_BUCKET" \
-  --server-side-encryption-configuration '{
-    "Rules": [{ "ApplyServerSideEncryptionByDefault": { "SSEAlgorithm": "AES256" } }]
-  }'
-
-aws s3api put-public-access-block --bucket "$BACKUP_BUCKET" \
+aws s3api put-public-access-block --bucket "$DEPLOY_BUCKET" \
   --public-access-block-configuration \
   "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
 
-aws s3api put-bucket-versioning --bucket "$BACKUP_BUCKET" \
-  --versioning-configuration Status=Enabled
-
-# Dumps are small and compressible; 30 days of them costs pennies.
-aws s3api put-bucket-lifecycle-configuration --bucket "$BACKUP_BUCKET" \
-  --lifecycle-configuration '{
-    "Rules": [
-      { "ID": "expire-dumps", "Status": "Enabled",
-        "Filter": { "Prefix": "mysql/" },
-        "Expiration": { "Days": 30 } },
-      { "ID": "clean-old-versions", "Status": "Enabled",
-        "Filter": { "Prefix": "" },
-        "NoncurrentVersionExpiration": { "NoncurrentDays": 7 } },
-      { "ID": "abort-incomplete", "Status": "Enabled",
-        "Filter": { "Prefix": "" },
-        "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 3 } }
-    ]
-  }'
+aws s3api put-bucket-encryption --bucket "$DEPLOY_BUCKET" \
+  --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
 ```
+
+No versioning: every object is either reproducible or already dated.
+
+### 3.2 Lifecycle rules for this project's prefix
+
+`put-bucket-lifecycle-configuration` **replaces every rule on the bucket**, the
+other projects' included. So this reads the existing rules, keeps all that are
+not this project's, and writes them back with this project's two, plus a
+bucket-wide clean-up of interrupted uploads if there is none yet. Safe to run
+again.
+
+```sh
+existing=$(aws s3api get-bucket-lifecycle-configuration --bucket "$DEPLOY_BUCKET" \
+    --query Rules --output json 2>/tmp/lc.err) \
+  || { grep -q NoSuchLifecycleConfiguration /tmp/lc.err && existing='[]'; } \
+  || { cat /tmp/lc.err; existing=; }
+
+rules=$(jq -n --argjson existing "${existing:?could not read the rules, see the error above}" \
+    --arg prefix "$S3_PREFIX" '{Rules: (
+  [ $existing[] | select((.ID // "") | startswith($prefix + "-") | not) ]
+  + [
+      { ID: "\($prefix)-releases", Status: "Enabled",
+        Filter: { Prefix: "\($prefix)/releases/" }, Expiration: { Days: 90 } },
+      { ID: "\($prefix)-backups", Status: "Enabled",
+        Filter: { Prefix: "\($prefix)/backups/mysql/" }, Expiration: { Days: 30 } }
+    ]
+  + (if any($existing[]; .ID == "abort-incomplete-uploads") then [] else [
+      { ID: "abort-incomplete-uploads", Status: "Enabled", Filter: { Prefix: "" },
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: 3 } } ] end)
+)}') && aws s3api put-bucket-lifecycle-configuration --bucket "$DEPLOY_BUCKET" \
+  --lifecycle-configuration "$rules"
+
+rm -f /tmp/lc.err
+aws s3api get-bucket-lifecycle-configuration --bucket "$DEPLOY_BUCKET" \
+  --query 'Rules[].[ID, Filter.Prefix, Expiration.Days]' --output table
+```
+
+The table must still list the other projects' rules. There are no folders to
+create: the first upload under a prefix makes it appear.
 
 ---
 
@@ -509,11 +554,17 @@ aws iam attach-role-policy --role-name "$PROJECT-instance" \
 # Pull the application image.
 aws iam attach-role-policy --role-name "$PROJECT-instance" \
   --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+```
 
+Its own permissions: the configuration parameter, and this project's prefix in
+the shared bucket. Running this again replaces the policy.
+
+```sh
 aws iam put-role-policy --role-name "$PROJECT-instance" \
   --policy-name config-and-backups \
   --policy-document "$(jq -n \
-      --arg region "$AWS_REGION" --arg acct "$ACCOUNT_ID" --arg bucket "$BACKUP_BUCKET" '{
+      --arg region "$AWS_REGION" --arg acct "$ACCOUNT_ID" \
+      --arg bucket "$DEPLOY_BUCKET" --arg prefix "$S3_PREFIX" '{
     Version: "2012-10-17",
     Statement: [
       { Sid: "ReadTheEnvParameter",
@@ -525,13 +576,24 @@ aws iam put-role-policy --role-name "$PROJECT-instance" \
         Action: ["kms:Decrypt"],
         Resource: "*",
         Condition: { StringEquals: { "kms:ViaService": "ssm.\($region).amazonaws.com" } } },
+      { Sid: "ReadReleases",
+        Effect: "Allow",
+        Action: "s3:GetObject",
+        Resource: "arn:aws:s3:::\($bucket)/\($prefix)/releases/*" },
       { Sid: "WriteBackups",
         Effect: "Allow",
-        Action: ["s3:PutObject", "s3:GetObject", "s3:ListBucket"],
-        Resource: ["arn:aws:s3:::\($bucket)", "arn:aws:s3:::\($bucket)/*"] }
+        Action: ["s3:PutObject", "s3:GetObject"],
+        Resource: "arn:aws:s3:::\($bucket)/\($prefix)/backups/*" },
+      { Sid: "ListOwnPrefixOnly",
+        Effect: "Allow",
+        Action: "s3:ListBucket",
+        Resource: "arn:aws:s3:::\($bucket)",
+        Condition: { StringLike: { "s3:prefix": ["\($prefix)/*"] } } }
     ]
   }')"
+```
 
+```sh
 aws iam create-instance-profile --instance-profile-name "$PROJECT-instance"
 aws iam add-role-to-instance-profile \
   --instance-profile-name "$PROJECT-instance" --role-name "$PROJECT-instance"
@@ -575,11 +637,14 @@ usual because this repository is public: **only a workflow running on the `prod`
 branch of your repository can assume this role.** A pull request from a fork
 cannot, and neither can a workflow on any other branch.
 
+Its permissions. Running this again replaces the policy:
+
 ```sh
 aws iam put-role-policy --role-name "$PROJECT-github-deploy" \
   --policy-name deploy \
   --policy-document "$(jq -n \
-      --arg acct "$ACCOUNT_ID" --arg region "$AWS_REGION" --arg tag "$INSTANCE_NAME" '{
+      --arg acct "$ACCOUNT_ID" --arg region "$AWS_REGION" \
+      --arg bucket "$DEPLOY_BUCKET" --arg prefix "$S3_PREFIX" --arg tag "$INSTANCE_NAME" '{
     Version: "2012-10-17",
     Statement: [
       { Sid: "EcrLogin", Effect: "Allow",
@@ -589,11 +654,15 @@ aws iam put-role-policy --role-name "$PROJECT-github-deploy" \
                  "ecr:InitiateLayerUpload","ecr:PutImage","ecr:UploadLayerPart",
                  "ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],
         Resource: "arn:aws:ecr:\($region):\($acct):repository/smart-access-control" },
-      { Sid: "RunTheDeployScript", Effect: "Allow",
+      { Sid: "UploadReleaseBundles", Effect: "Allow",
+        Action: "s3:PutObject",
+        Resource: "arn:aws:s3:::\($bucket)/\($prefix)/releases/*" },
+      { Sid: "SendCommandDocument", Effect: "Allow",
         Action: "ssm:SendCommand",
-        Resource: [
-          "arn:aws:ssm:\($region)::document/AWS-RunShellScript",
-          "arn:aws:ec2:\($region):\($acct):instance/*" ],
+        Resource: "arn:aws:ssm:\($region)::document/AWS-RunShellScript" },
+      { Sid: "SendCommandInstance", Effect: "Allow",
+        Action: "ssm:SendCommand",
+        Resource: "arn:aws:ec2:\($region):\($acct):instance/*",
         Condition: { StringEquals: { "ssm:resourceTag/Name": $tag } } },
       { Sid: "ReadTheResult", Effect: "Allow",
         Action: ["ssm:ListCommandInvocations","ssm:GetCommandInvocation","ssm:ListCommands"],
@@ -605,8 +674,9 @@ export GH_ROLE_ARN=arn:aws:iam::$ACCOUNT_ID:role/$PROJECT-github-deploy
 echo "$GH_ROLE_ARN"
 ```
 
-`ssm:SendCommand` is scoped by instance tag and to one document, so the role can
-run `aws/deploy.sh` on this instance and nothing else anywhere.
+`ssm:SendCommand` is scoped to one document and, by tag, to this instance. The
+two are separate statements because the document has no `Name` tag: a tag
+condition covering both would refuse every deploy.
 
 ---
 
@@ -647,17 +717,15 @@ can brute-force it, and there is no key pair to lose.
 ### 6.2 User data
 
 [aws/ec2-bootstrap.sh](../../aws/ec2-bootstrap.sh) installs Docker and the
-Compose plugin, creates the swap file, clones this repository for its compose
-file and configuration, installs the nightly backup timer, and turns on
-unattended security patching. Fill in the bucket name first:
+Compose plugin, creates the swap file, installs the nightly backup timer, and
+turns on unattended security patching. It needs no bucket name: the first
+deploy brings it. Only the region is filled in:
 
 ```sh
 sed -e "s|^AWS_REGION=.*|AWS_REGION=$AWS_REGION|" \
-    -e "s|^BACKUP_BUCKET=.*|BACKUP_BUCKET=$BACKUP_BUCKET|" \
-    -e "s|^GIT_REMOTE=.*|GIT_REMOTE=https://github.com/$GH_REPO.git|" \
     aws/ec2-bootstrap.sh > /tmp/user-data.sh
 
-grep -E '^(AWS_REGION|ECR_REPO|SSM_ENV_PARAM|BACKUP_BUCKET|GIT_REMOTE)=' /tmp/user-data.sh
+grep -E '^(AWS_REGION|ECR_REPO|SSM_ENV_PARAM)=' /tmp/user-data.sh
 ```
 
 ### 6.3 Launch
@@ -804,13 +872,26 @@ and the `docker login` line above can be dropped.
 
 ### 7.2 Deploy
 
+Upload the release bundle, then have the instance unpack it and run the deploy
+script inside. This is what the workflow does on every deploy:
+
 ```sh
+git -c tar.umask=0022 archive --format=tar.gz -o /tmp/release.tar.gz \
+  "$SHA" docker-compose.aws.yml aws docker
+aws s3 cp /tmp/release.tar.gz "s3://$DEPLOY_BUCKET/$S3_PREFIX/releases/$SHA.tar.gz" --sse AES256
+
 aws ssm send-command \
   --document-name AWS-RunShellScript \
   --targets "Key=tag:Name,Values=$INSTANCE_NAME" \
   --comment "first deploy" \
   --timeout-seconds 900 \
-  --parameters "commands=['sudo /opt/smart-access/aws/deploy.sh $SHA']" \
+  --parameters "$(jq -n --arg sha "$SHA" --arg bucket "$DEPLOY_BUCKET" --arg prefix "$S3_PREFIX" '
+    "/opt/smart-access/releases/\($sha)" as $dir | {commands: [
+      "set -euo pipefail",
+      "mkdir -p \($dir)",
+      "aws s3 cp s3://\($bucket)/\($prefix)/releases/\($sha).tar.gz - --only-show-errors | tar -xz -C \($dir)",
+      "sudo env DEPLOY_BUCKET=\($bucket) S3_PREFIX=\($prefix) bash \($dir)/aws/deploy.sh \($sha)"
+    ]}')" \
   --query 'Command.CommandId' --output text
 ```
 
@@ -824,9 +905,10 @@ aws ssm list-command-invocations --command-id "$CMD_ID" --details \
   --output text
 ```
 
-[aws/deploy.sh](../../aws/deploy.sh) checks out the commit (for the compose file
-and the mounted configuration — **not** the application code, which is in the
-image), fetches the `.env` from SSM, refuses to continue if it has no `APP_KEY`,
+[aws/deploy.sh](../../aws/deploy.sh) records the bucket and prefix in
+`/etc/smart-access.conf` for the nightly backup, installs the compose file and
+the mounted configuration into `/opt/smart-access` (**not** the application
+code, which is in the image), fetches the `.env` from SSM, refuses to continue if it has no `APP_KEY`,
 pulls the image, starts the stack, and waits for `/up` to answer before
 reporting success.
 
@@ -915,6 +997,7 @@ identifiers, not secrets — nothing here needs encrypting):
 |---|---|
 | `AWS_REGION` | `ap-south-1` |
 | `AWS_ROLE_ARN` | the `$GH_ROLE_ARN` from Part 5.2 |
+| `DEPLOY_BUCKET` | the shared bucket's name, `$DEPLOY_BUCKET` from Part 1 |
 | `ECR_REPOSITORY` | `smart-access-control` |
 | `INSTANCE_NAME_TAG` | `smart-access-prod` |
 
@@ -932,8 +1015,11 @@ committed and ready. What it does:
 2. Exchanges GitHub's OIDC token for the AWS role. No access keys anywhere.
 3. Builds the `prod` target and pushes it tagged with the commit SHA and `prod`,
    caching layers in GitHub's cache.
-4. Calls `ssm send-command` to run `aws/deploy.sh <sha>` on the instance, polls
-   until it finishes, and prints the script's output into the workflow log.
+4. Uploads the compose file, `aws/` and `docker/` as
+   `s3://$DEPLOY_BUCKET/smart_access_control_web/releases/<sha>.tar.gz`.
+5. Calls `ssm send-command` to unpack that bundle on the instance and run the
+   `aws/deploy.sh` inside it, polls until it finishes, and prints the script's
+   output into the workflow log.
 
 Two decisions in it worth being explicit about:
 
@@ -947,7 +1033,17 @@ Two decisions in it worth being explicit about:
 
 ### 8.3 Rolling back
 
-Each release is an image tag and a commit, and they are the same string:
+Each release is an image tag and a bundle in S3, both named by the same commit.
+Run the workflow with the older sha; it rebuilds or re-uploads whatever has
+expired:
+
+```sh
+gh workflow run deploy-prod.yml -R "$GH_REPO" --ref prod -f sha=<previous-sha>
+```
+
+Or directly, while ECR still has the image (the newest 15) and S3 the bundle
+(90 days). `deploy.sh` needs the full 40-character sha and fetches the bundle
+itself:
 
 ```sh
 aws ssm send-command \
@@ -955,6 +1051,10 @@ aws ssm send-command \
   --targets "Key=tag:Name,Values=$INSTANCE_NAME" \
   --parameters "commands=['sudo /opt/smart-access/aws/deploy.sh <previous-sha>']"
 ```
+
+Do not roll back to a release from before the move to the shared bucket
+(Part 13): its backup script does not know the new location, so the nightly
+backup fails until you deploy a newer release.
 
 Mind the one asymmetry: **a rollback does not undo a migration.** Laravel
 migrations here are additive, so rolling the code back onto a newer schema
@@ -970,7 +1070,8 @@ fix instead.
 Already running: the bootstrap script installed a systemd timer that calls
 [aws/backup-mysql.sh](../../aws/backup-mysql.sh) at 02:40 UTC. It takes a
 `--single-transaction` dump (no table locks — `access_events` is being appended
-to continuously), compresses it, streams it to S3, and then checks the object's
+to continuously), compresses it, streams it to
+`s3://$DEPLOY_BUCKET/smart_access_control_web/backups/mysql/`, and then checks the object's
 size so an empty dump fails loudly rather than sitting there looking like a
 backup.
 
@@ -988,7 +1089,7 @@ exit
 ```
 
 ```sh
-aws s3 ls "s3://$BACKUP_BUCKET/mysql/"
+aws s3 ls "s3://$DEPLOY_BUCKET/$S3_PREFIX/backups/mysql/"
 ```
 
 ### 9.2 Daily EBS snapshots
@@ -1283,6 +1384,116 @@ should open the door within a couple of seconds.
 
 ---
 
+## Part 13 — Moving an existing installation to the shared bucket
+
+For an instance set up when this project had its own bucket,
+`smart-access-backups-<account-id>`. Existing dumps are **not** copied: they are
+deleted with the old bucket in 13.6. Do 13.1 to 13.5 in one sitting, since the
+nightly backup (02:40 UTC) fails between 13.3 and 13.4.
+
+### 13.1 Shell variables
+
+Run [Recovering your shell variables](#recovering-your-shell-variables), but
+set the bucket by hand, because the GitHub variable does not exist yet:
+
+```sh
+export DEPLOY_BUCKET=lmanoj-common-$ACCOUNT_ID
+export S3_PREFIX=smart_access_control_web
+export OLD_BUCKET=smart-access-backups-$ACCOUNT_ID
+
+aws s3api head-bucket --bucket "$DEPLOY_BUCKET" >/dev/null && echo "shared bucket found"
+```
+
+If it is not found, create it with Part 3.1.
+
+### 13.2 Lifecycle rules
+
+Run the block in [Part 3.2](#32-lifecycle-rules-for-this-projects-prefix). The
+table it prints must show the two `smart_access_control_web-` rules next to the
+other projects' rules.
+
+### 13.3 IAM policies and the GitHub variable
+
+The roles stay; only their inline policies are replaced. Run the two
+`aws iam put-role-policy` blocks, and nothing else, from:
+
+- [Part 5.1](#51-the-instance-profile): policy `config-and-backups` on
+  `smart-access-instance`;
+- [Part 5.2](#52-the-github-actions-role): policy `deploy` on
+  `smart-access-github-deploy`.
+
+Then set the variable the workflow reads:
+
+```sh
+gh api -X POST "repos/$GH_REPO/actions/variables" \
+  -f name=DEPLOY_BUCKET -f value="$DEPLOY_BUCKET"
+
+gh api "repos/$GH_REPO/actions/variables/DEPLOY_BUCKET" --jq .value
+```
+
+Or in the browser: Settings → Secrets and variables → Actions → Variables →
+New repository variable. If it exists already, the first command fails with
+`Already exists`; change it in the browser.
+
+### 13.4 Deploy
+
+Merge to `prod`. The workflow uploads the first bundle and the instance runs
+the new `deploy.sh` from it, which prints
+`recorded s3://…/smart_access_control_web/ in /etc/smart-access.conf` and drops
+the old `BACKUP_BUCKET` line from that file. Nothing has to be changed on the
+instance by hand.
+
+### 13.5 Check it
+
+```sh
+aws s3 ls "s3://$DEPLOY_BUCKET/$S3_PREFIX/releases/"     # <sha>.tar.gz
+aws ssm start-session --target "$INSTANCE_ID"
+```
+
+In the session:
+
+```sh
+cat /etc/smart-access.conf                    # DEPLOY_BUCKET and S3_PREFIX, no BACKUP_BUCKET
+sudo systemctl start smart-access-backup.service
+sudo journalctl -u smart-access-backup.service --no-pager -n 5   # "[backup] verified ... bytes"
+exit
+```
+
+```sh
+aws s3 ls "s3://$DEPLOY_BUCKET/$S3_PREFIX/backups/mysql/"   # the dump just taken
+```
+
+**Do not go on until that dump is listed.** After 13.6 it is the only one.
+
+### 13.6 Delete the old bucket
+
+This permanently deletes every old dump. The daily EBS snapshots (Part 9.2) are
+not affected.
+
+```sh
+echo "$OLD_BUCKET"                                       # smart-access-backups-<account-id>
+aws s3 ls "s3://$OLD_BUCKET" --recursive --summarize     # look before deleting
+```
+
+The old bucket is versioned, so `aws s3 rb --force` is not enough: it leaves
+the old versions behind and fails with `BucketNotEmpty`. Delete every version
+and delete marker, then the bucket:
+
+```sh
+while :; do
+  batch=$(aws s3api list-object-versions --bucket "$OLD_BUCKET" --no-paginate --output json \
+    | jq -c '{Quiet: true, Objects: [(.Versions[]?, .DeleteMarkers[]?) | {Key, VersionId}]}')
+  [ "$(jq '.Objects | length' <<<"${batch:-null}")" -gt 0 ] || break
+  aws s3api delete-objects --bucket "$OLD_BUCKET" --delete "$batch" || break
+done
+
+aws s3api delete-bucket --bucket "$OLD_BUCKET" --region "$AWS_REGION"
+
+aws s3api head-bucket --bucket "$OLD_BUCKET"             # 404 Not Found: it is gone
+```
+
+---
+
 ## Running it day to day
 
 Everything goes through an SSM session:
@@ -1342,7 +1553,7 @@ dc exec mysql sh -c 'mysql -u root -p"$MYSQL_ROOT_PASSWORD" -e "SELECT @@innodb_
 ```
 
 If they are the image defaults, the bind mounts are not in place — confirm the
-checkout at `/opt/smart-access` is the commit you deployed. If they applied and
+files in `/opt/smart-access/docker/aws` match the commit you deployed. If they applied and
 it still thrashes, move to `t4g.medium`.
 
 **Login succeeds, then every dashboard call returns 401.**
@@ -1370,6 +1581,15 @@ limits failed attempts, so fix the cause before retrying.
 container or dangling volume can accumulate: `sudo docker system prune -f`
 (which does **not** touch named volumes, so your database is safe).
 
+**The workflow fails at "Upload the release bundle" with `AccessDenied`.** The
+`deploy` policy does not allow this bucket and prefix. Re-run its
+`put-role-policy` block (Part 5.2). The same error inside the deploy step's
+output is the instance's policy (Part 5.1).
+
+**The backup log says `DEPLOY_BUCKET: missing from /etc/smart-access.conf`.**
+The instance has not been deployed through the workflow since the move to the
+shared bucket. Deploy once.
+
 ### Recovering your shell variables
 
 ```sh
@@ -1379,7 +1599,8 @@ export PROJECT=smart-access
 export INSTANCE_NAME=smart-access-prod
 export GH_REPO=lilanmanoj/smart_access_control_web
 export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-export BACKUP_BUCKET=$PROJECT-backups-$ACCOUNT_ID
+export DEPLOY_BUCKET=$(gh api "repos/$GH_REPO/actions/variables/DEPLOY_BUCKET" --jq .value)
+export S3_PREFIX=smart_access_control_web
 export ECR_URI=$(aws ecr describe-repositories --repository-names smart-access-control --query 'repositories[0].repositoryUri' --output text)
 export INSTANCE_ID=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=$INSTANCE_NAME" "Name=instance-state-name,Values=running" --query 'Reservations[0].Instances[0].InstanceId' --output text)
 export PUBLIC_IP=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
@@ -1407,16 +1628,17 @@ a replacement instance is about fifteen minutes:
 1. Re-run Part 6 (security group already exists — just the launch).
 2. `aws ec2 associate-address` moves the Elastic IP, so the address and your DNS
    do not change.
-3. Deploy the last known-good SHA (Part 7.2). The stack comes up with an empty
+3. Deploy the last known-good SHA by running the workflow (Part 8.3). The stack comes up with an empty
    database and the migrations run.
 4. Restore the most recent dump:
 
 ```sh
-aws s3 ls "s3://$BACKUP_BUCKET/mysql/" | tail -5
+aws s3 ls "s3://$DEPLOY_BUCKET/$S3_PREFIX/backups/mysql/" | tail -5
 
 aws ssm start-session --target "$INSTANCE_ID"
 cd /opt/smart-access
-aws s3 cp "s3://<bucket>/mysql/<file>" - | gunzip \
+. /etc/smart-access.conf          # DEPLOY_BUCKET, S3_PREFIX
+aws s3 cp "s3://$DEPLOY_BUCKET/$S3_PREFIX/backups/mysql/<file>" - | gunzip \
   | sudo docker compose --env-file compose.env -f docker-compose.aws.yml \
       exec -T mysql sh -c 'exec mysql -u root -p"$MYSQL_ROOT_PASSWORD" smart_access'
 ```
@@ -1440,7 +1662,13 @@ aws ec2 delete-security-group --group-id "$SG_ID"
 aws cloudwatch delete-alarms --alarm-names "$PROJECT-system-check-failed"
 aws dlm get-lifecycle-policies --query 'Policies[].PolicyId'   # then delete-lifecycle-policy
 aws ecr delete-repository --repository-name smart-access-control --force
-aws s3 rb "s3://$BACKUP_BUCKET" --force
+# This project's objects and lifecycle rules only. The shared bucket stays.
+aws s3 rm "s3://$DEPLOY_BUCKET/$S3_PREFIX/" --recursive
+rules=$(aws s3api get-bucket-lifecycle-configuration --bucket "$DEPLOY_BUCKET" --output json \
+  | jq --arg prefix "$S3_PREFIX" '{Rules: [.Rules[] | select((.ID // "") | startswith($prefix + "-") | not)]}')
+if [ "$(jq '.Rules | length' <<<"$rules")" -gt 0 ]; then
+  aws s3api put-bucket-lifecycle-configuration --bucket "$DEPLOY_BUCKET" --lifecycle-configuration "$rules"
+fi
 aws ssm delete-parameter --name /smart-access/prod/env
 
 aws iam remove-role-from-instance-profile --instance-profile-name "$PROJECT-instance" --role-name "$PROJECT-instance"
