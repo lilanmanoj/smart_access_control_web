@@ -37,7 +37,7 @@ class UserController extends Controller
         $this->authorize('viewAny', User::class);
 
         $users = User::query()
-            ->with(['roles', 'tenant'])
+            ->with(['roles.permissions', 'permissions', 'tenant'])
             // Users are not covered by the tenant global scope — a SuperAdmin
             // has no tenant — so the scoping is explicit here.
             ->when(! $request->user()->isSuperAdmin(), fn ($q) => $q->where('tenant_id', $request->user()->tenant_id))

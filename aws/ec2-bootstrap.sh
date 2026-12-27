@@ -6,8 +6,10 @@
 # aws/deploy.sh. It installs nothing application-specific: no PHP, no MySQL
 # client, no Composer. Those all live in the image.
 #
-# Edit the four values in the CONFIGURATION block before pasting this in as
-# user data. Output lands in /var/log/cloud-init-output.log.
+# Usable as user data once AWS_REGION below is right. The S3 bucket is not set
+# here: the first deploy records it in /etc/smart-access.conf, from the
+# DEPLOY_BUCKET repository variable. Output lands in
+# /var/log/cloud-init-output.log.
 #
 set -euxo pipefail
 
@@ -15,22 +17,19 @@ set -euxo pipefail
 AWS_REGION=ap-south-1
 ECR_REPO=smart-access-control
 SSM_ENV_PARAM=/smart-access/prod/env
-BACKUP_BUCKET=REPLACE-WITH-YOUR-BUCKET
-GIT_REMOTE=https://github.com/lilanmanoj/smart_access_control_web.git
 COMPOSE_VERSION=v2.32.4
 # -----------------------------------------------------------------------------
 
+# deploy.sh appends DEPLOY_BUCKET and S3_PREFIX on the first deploy.
 cat > /etc/smart-access.conf <<CONF
 AWS_REGION=${AWS_REGION}
 ECR_REPO=${ECR_REPO}
 SSM_ENV_PARAM=${SSM_ENV_PARAM}
-BACKUP_BUCKET=${BACKUP_BUCKET}
-GIT_REMOTE=${GIT_REMOTE}
 CONF
 chmod 644 /etc/smart-access.conf
 
 dnf -q -y update
-dnf -q -y install docker git jq
+dnf -q -y install docker jq
 
 # Amazon Linux 2023 packages Docker but not the Compose v2 plugin.
 install -d /usr/libexec/docker/cli-plugins
@@ -72,22 +71,21 @@ JSON
 systemctl restart docker
 
 # ---------------------------------------------------------------------------
-# The repository, for docker-compose.aws.yml and the configuration it mounts.
-# deploy.sh checks out the exact commit of each release.
+# Each deploy unpacks its release bundle from S3 under releases/ and installs
+# the compose file and configuration into /opt/smart-access.
 # ---------------------------------------------------------------------------
-if [ ! -d /opt/smart-access/.git ]; then
-    git clone --depth 50 --branch prod "${GIT_REMOTE}" /opt/smart-access
-fi
-git config --global --add safe.directory /opt/smart-access
+install -d -m 755 /opt/smart-access /opt/smart-access/releases
 
 # ---------------------------------------------------------------------------
-# Nightly database backup to S3.
+# Nightly database backup to S3. The script arrives with the first deploy; the
+# unit is skipped quietly until then.
 # ---------------------------------------------------------------------------
 cat > /etc/systemd/system/smart-access-backup.service <<'UNIT'
 [Unit]
 Description=Smart Access Control - MySQL backup to S3
 After=docker.service
 Requires=docker.service
+ConditionPathExists=/opt/smart-access/aws/backup-mysql.sh
 
 [Service]
 Type=oneshot
@@ -123,4 +121,4 @@ sed -i 's/^upgrade_type.*/upgrade_type = security/;s/^apply_updates.*/apply_upda
     /etc/dnf/automatic.conf
 systemctl enable --now dnf-automatic.timer
 
-echo "bootstrap complete — run aws/deploy.sh <sha> to deploy"
+echo "bootstrap complete — run the GitHub workflow to deploy"
