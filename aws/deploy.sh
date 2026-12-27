@@ -8,21 +8,71 @@
 # over an SSM session. It is idempotent: running it twice with the same sha
 # converges on the same state.
 #
-# The sha identifies both halves of a release — the image tag in ECR and the
-# commit this repository is checked out at, which supplies docker-compose.aws.yml
-# and the configuration it mounts. Pinning both to one sha is what makes a
-# rollback a single argument.
+# The sha identifies both halves of a release: the image tag in ECR, and the
+# bundle in S3 (s3://$DEPLOY_BUCKET/$S3_PREFIX/releases/<sha>.tar.gz) holding
+# docker-compose.aws.yml, the configuration it mounts, and this script. Pinning
+# both to one sha is what makes a rollback a single argument.
+#
+# The workflow unpacks the bundle and runs the copy of this script inside it,
+# with DEPLOY_BUCKET and S3_PREFIX set. Run from anywhere else, the script
+# fetches the bundle itself and hands over to the copy inside.
 #
 set -euo pipefail
 
 SHA="${1:?usage: deploy.sh <git-sha>}"
+[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "[deploy] FATAL: '$SHA' is not a full 40-character commit sha" >&2; exit 1; }
+
 APP_DIR=/opt/smart-access
+RELEASE="$APP_DIR/releases/$SHA"
+KEEP_RELEASES=5
+CONF=/etc/smart-access.conf
 COMPOSE=(docker compose --env-file "$APP_DIR/compose.env" -f "$APP_DIR/docker-compose.aws.yml")
 
+# Read what the caller passed before sourcing the conf, which holds the last
+# recorded pair, so a value from the workflow wins over an older one.
+NEW_BUCKET="${DEPLOY_BUCKET:-}"
+NEW_PREFIX="${S3_PREFIX:-}"
+
 # shellcheck source=/dev/null
-. /etc/smart-access.conf          # AWS_REGION, ECR_REPO, SSM_ENV_PARAM, GIT_REMOTE
+. "$CONF"   # AWS_REGION, ECR_REPO, SSM_ENV_PARAM (+ DEPLOY_BUCKET, S3_PREFIX once recorded)
 
 log() { printf '[deploy] %s\n' "$*"; }
+
+# ---------------------------------------------------------------------------
+# 0. Where this project's objects live in the shared S3 bucket. Recorded in the
+#    conf for the nightly backup, and so that a deploy run by hand reuses it.
+# ---------------------------------------------------------------------------
+if [ -n "$NEW_BUCKET" ] || [ -n "$NEW_PREFIX" ]; then
+    [[ "$NEW_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] \
+        || { log "FATAL: DEPLOY_BUCKET='$NEW_BUCKET' is not a valid bucket name"; exit 1; }
+    [[ "$NEW_PREFIX" =~ ^[A-Za-z0-9_.-]+$ ]] \
+        || { log "FATAL: S3_PREFIX='$NEW_PREFIX' is not a valid prefix"; exit 1; }
+
+    # Compare with the file, not with the sourced variables: those keep the
+    # passed-in values when the file has none. BACKUP_BUCKET is the retired
+    # name of a bucket this project used to have to itself.
+    recorded=$(grep -E '^(DEPLOY_BUCKET|S3_PREFIX|BACKUP_BUCKET)=' "$CONF" || true)
+    if [ "$recorded" != "$(printf 'DEPLOY_BUCKET=%s\nS3_PREFIX=%s' "$NEW_BUCKET" "$NEW_PREFIX")" ]; then
+        sed -i -E '/^(DEPLOY_BUCKET|S3_PREFIX|BACKUP_BUCKET)=/d' "$CONF"
+        printf 'DEPLOY_BUCKET=%s\nS3_PREFIX=%s\n' "$NEW_BUCKET" "$NEW_PREFIX" >> "$CONF"
+        log "recorded s3://${NEW_BUCKET}/${NEW_PREFIX}/ in $CONF"
+    fi
+    DEPLOY_BUCKET="$NEW_BUCKET" S3_PREFIX="$NEW_PREFIX"
+fi
+: "${DEPLOY_BUCKET:?not passed in and not recorded in $CONF - deploy through the workflow, or set DEPLOY_BUCKET and S3_PREFIX}"
+: "${S3_PREFIX:?not passed in and not recorded in $CONF}"
+
+# ---------------------------------------------------------------------------
+# 1. The release. Always continue in the copy of this script that belongs to
+#    the sha being deployed, not in whichever one was installed last.
+# ---------------------------------------------------------------------------
+if [ "$(cd "$(dirname "$0")/.." && pwd -P)" != "$(readlink -m "$RELEASE")" ]; then
+    log "fetching the release bundle for ${SHA:0:7}"
+    mkdir -p "$RELEASE"
+    aws s3 cp "s3://${DEPLOY_BUCKET}/${S3_PREFIX}/releases/${SHA}.tar.gz" - \
+        --region "$AWS_REGION" --only-show-errors | tar -xz -C "$RELEASE"
+    exec bash "$RELEASE/aws/deploy.sh" "$SHA"
+fi
 
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
@@ -30,13 +80,16 @@ IMAGE="${REGISTRY}/${ECR_REPO}:${SHA}"
 
 cd "$APP_DIR"
 
-# ---------------------------------------------------------------------------
-# 1. The compose file and mounted configuration, at this release's commit.
-#    No application code runs from here — that lives in the image.
-# ---------------------------------------------------------------------------
-log "checking out $SHA"
-git fetch --depth 50 origin "$SHA" 2>/dev/null || git fetch --depth 50 origin prod
-git checkout --force --detach "$SHA"
+# Install the compose file, the configuration it mounts and these scripts into
+# APP_DIR. Not run from releases/<sha> directly: the bind-mount paths would then
+# change with every release, and Compose would recreate MySQL each time. Only
+# files that differ are replaced. No application code here; that is in the image.
+log "installing the files of ${SHA:0:7}"
+while IFS= read -r -d '' file; do
+    [ -f "$APP_DIR/$file" ] \
+        && [ "$(sha256sum < "$RELEASE/$file")" = "$(sha256sum < "$APP_DIR/$file")" ] \
+        || install -D -m "$(stat -c %a "$RELEASE/$file")" "$RELEASE/$file" "$APP_DIR/$file"
+done < <(cd "$RELEASE" && find docker-compose.aws.yml aws docker -type f -print0)
 
 # ---------------------------------------------------------------------------
 # 2. Configuration. The single source of truth is the SSM parameter, so a
@@ -140,5 +193,14 @@ if grep -qE '^MQTT_ENABLED=(true|1)\b' "$APP_DIR/.env"; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# 6. Housekeeping. A rollback past the last few releases downloads its bundle
+#    from S3 again.
+# ---------------------------------------------------------------------------
 docker image prune -af --filter 'until=72h' >/dev/null 2>&1 || true
+touch "$RELEASE"
+find "$APP_DIR/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
+    | sort -rn | tail -n +$((KEEP_RELEASES + 1)) | cut -d' ' -f2- \
+    | while IFS= read -r old; do rm -rf -- "$old"; done
+
 log "deployed ${SHA}"

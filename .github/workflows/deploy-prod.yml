@@ -23,6 +23,12 @@ permissions:
   id-token: write      # for the OIDC token exchanged for the AWS role
   contents: read
 
+env:
+  # Everything this project stores in the shared S3 bucket (the DEPLOY_BUCKET
+  # variable) lives under this prefix. Each deploy passes both to the instance.
+  # Keep it in step with the IAM policies in docs/deploy/aws-ec2.md, Part 5.
+  S3_PREFIX: smart_access_control_web
+
 jobs:
   deploy:
     # A native arm64 runner, because the instance is Graviton (t4g). GitHub
@@ -39,6 +45,24 @@ jobs:
       - name: Resolve the commit being deployed
         id: rev
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Fail here, before the build, rather than at the upload after it.
+      - name: Check the repository variables
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          INSTANCE_NAME_TAG: ${{ vars.INSTANCE_NAME_TAG }}
+        run: |
+          missing=()
+          for name in AWS_REGION AWS_ROLE_ARN DEPLOY_BUCKET ECR_REPOSITORY INSTANCE_NAME_TAG; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::repository variables not set: ${missing[*]} (docs/deploy/aws-ec2.md, Part 8.1)"
+            exit 1
+          fi
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -65,22 +89,45 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # The compose file, the configuration it mounts and the deploy scripts.
+      # The instance unpacks this instead of cloning the repository.
+      - name: Upload the release bundle
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+          BUCKET: ${{ vars.DEPLOY_BUCKET }}
+        run: |
+          git -c tar.umask=0022 archive --format=tar.gz -o "$RUNNER_TEMP/release.tar.gz" \
+            "$SHA" docker-compose.aws.yml aws docker
+          aws s3 cp "$RUNNER_TEMP/release.tar.gz" \
+            "s3://${BUCKET}/${S3_PREFIX}/releases/${SHA}.tar.gz" --sse AES256 --only-show-errors
+
       # SSM Run Command rather than SSH: no key material in this repository,
       # no inbound port 22 on the instance, and the whole deploy is recorded in
       # the SSM command history with its output.
       - name: Deploy to the instance
         env:
           SHA: ${{ steps.rev.outputs.sha }}
+          BUCKET: ${{ vars.DEPLOY_BUCKET }}
           INSTANCE_TAG: ${{ vars.INSTANCE_NAME_TAG }}
         run: |
           set -euo pipefail
+
+          # Runs the deploy script inside the bundle, so a release is always
+          # deployed by its own version of the script.
+          params=$(jq -n --arg sha "$SHA" --arg bucket "$BUCKET" --arg prefix "$S3_PREFIX" '
+            "/opt/smart-access/releases/\($sha)" as $dir | {commands: [
+              "set -euo pipefail",
+              "mkdir -p \($dir)",
+              "aws s3 cp s3://\($bucket)/\($prefix)/releases/\($sha).tar.gz - --only-show-errors | tar -xz -C \($dir)",
+              "sudo env DEPLOY_BUCKET=\($bucket | @sh) S3_PREFIX=\($prefix | @sh) bash \($dir)/aws/deploy.sh \($sha)"
+            ]}')
 
           command_id=$(aws ssm send-command \
             --document-name AWS-RunShellScript \
             --targets "Key=tag:Name,Values=${INSTANCE_TAG}" \
             --comment "deploy ${SHA:0:7}" \
             --timeout-seconds 600 \
-            --parameters "commands=['sudo /opt/smart-access/aws/deploy.sh ${SHA}']" \
+            --parameters "$params" \
             --query 'Command.CommandId' --output text)
 
           echo "SSM command: $command_id"

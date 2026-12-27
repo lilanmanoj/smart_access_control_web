@@ -12,9 +12,9 @@
 # `npm ci` and `tsc` without being OOM-killed, and a box that builds its own
 # image is a box whose running code nobody can identify.
 #
-# The repository is checked out on the instance only for this file and the
-# configuration mounted below. The application code that runs is the code
-# baked into $APP_IMAGE — editing the checkout changes nothing.
+# The instance holds this file and the configuration mounted below, installed
+# by aws/deploy.sh from the release bundle in S3. The application code that
+# runs is the code baked into $APP_IMAGE.
 #
 name: smart-access-control
 
